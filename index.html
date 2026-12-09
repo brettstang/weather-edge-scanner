@@ -185,6 +185,9 @@
   .smartbox .mixes { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
   .smartbox .mix { display:inline-flex; align-items:center; gap:5px; font-size:12px; padding:3px 8px; border-radius:999px; background:rgba(255,255,255,.08); }
   .smartbox .mix i { width:8px; height:8px; border-radius:50%; } .smartbox .mix small { color:var(--muted); }
+  .smartbox .odds2 { display:flex; gap:8px; margin-top:8px; }
+  .smartbox .odds2 div { flex:1; text-align:center; padding:6px 4px; border-radius:10px; background:rgba(255,255,255,.07); font-size:11px; color:var(--muted); }
+  .smartbox .odds2 b { display:block; font-size:18px; color:#fff; } .smartbox .odds2 .pos b { color:#5ee08a; } .smartbox .odds2 .neg b { color:#ff7a7a; }
   .cap { font-size:12px; color:var(--faint); margin-top:12px; }
   details.hours { margin:10px 0 2px; }
   details.hours summary { background:rgba(255,255,255,.06); padding:10px 14px; border-radius:12px; font-size:14px; }
@@ -428,10 +431,16 @@ function smartBox(h) {
   const mix = S.used.map(u => `<span class="mix"><i style="background:${MODEL_COLORS[u.id] || "#aaa"}"></i>${esc(SHORT[u.id] || u.name)}${S.used.length > 1 ? ` ${Math.round(u.w * 100)}%` : ""}${!S.fallback && Math.abs(u.bias) >= 0.1 ? ` <small>${u.bias > 0 ? "−" : "+"}${Math.abs(u.bias).toFixed(1)}°</small>` : ""}</span>`).join("");
   const track = S.fallback
     ? `<div class="sd">${esc(S.reason || "Not enough history yet")}, so this is a plain average of the models.</div>`
-    : `<div class="sd">Past ${S.days} days at ${esc(h.station)}: Smart missed by <b>±${S.smartMiss ?? "?"}°</b>${S.blendMiss != null ? `, Open-Meteo by <b>±${S.blendMiss}°</b>` : ""} (forecasts made ${S.lead === 2 ? "2 days" : "1 day"} ahead).</div>`;
+    : `<div class="sd">Tested on the past ${S.days} days at ${esc(h.station)} (each day predicted without learning from it): Smart missed by <b>±${S.smartMiss ?? "?"}°</b>${S.blendMiss != null ? `, Open-Meteo by <b>±${S.blendMiss}°</b>` : ""} (forecasts made ${S.lead === 1 ? "1 day" : S.lead + " days"} ahead).</div>`;
+  const edge = h.smartEdge, odds = h.smartProb == null ? "" : `<div class="odds2">
+      <div><b>${pct(h.smartProb)}</b>Smart chance</div>
+      <div><b>${pct(h.yesPct)}</b>Market</div>
+      <div class="${edge > 0 ? "pos" : edge < 0 ? "neg" : ""}"><b>${edge == null ? "?" : (edge > 0 ? "+" : "") + Math.round(edge)}</b>Edge (pts)</div>
+    </div>`;
   return `<div class="smartbox">
-    <div class="sh"><span>🧠 Smart ${lo ? "low" : "high"}</span><b>${Math.round(v * 10) / 10}°${h.unit}</b>${pill}</div>
-    <div class="sd">${short ? `Rounds to ${h.smartRounded}°, ${short}. ` : ""}${S.fallback ? "" : "Most accurate model here (past 7 days), bias-corrected:"}</div>
+    <div class="sh"><span>🧠 Smart ${lo ? "low" : "high"}</span><b>${Math.round(v * 10) / 10}°${h.unit}${S.sigma ? `<small style="font-size:12px;font-weight:600;color:var(--muted)"> ±${S.sigma}</small>` : ""}</b>${pill}</div>
+    ${odds}
+    <div class="sd">${short ? `Rounds to ${h.smartRounded}°, ${short}. ` : ""}${S.fallback ? "" : S.method === "best" ? "Most accurate model here, bias-corrected (beat the blend in testing):" : "Blend of the most accurate models here, each bias-corrected, weighted by accuracy:"}</div>
     <div class="mixes">${mix}</div>
     ${track}
   </div>`;
@@ -544,9 +553,9 @@ function render(data) {
         ${lt(o.tz)}
         ${bar(o.low?.threshold ?? null, o.high?.threshold ?? null, o.forecast, o.unit, o.smart ? (o.smart.adjusted ?? o.smart.value) : null)}
         <div class="edges">
-          <span style="color:var(--cold)">${o.low ? `≤${o.low.threshold}° · ${pct(o.low.yesPct)}` : "–"}</span>
+          <span style="color:var(--cold)">${o.low ? `≤${o.low.threshold}° · ${pct(o.low.yesPct)}${o.low.smartProb != null ? ` <span style="color:#c9a7ff">🧠${pct(o.low.smartProb)}</span>` : ""}` : "–"}</span>
           <span style="color:#fff">${Math.round(o.forecast * 10) / 10}°${o.smart ? ` <span style="color:#c9a7ff">· 🧠 ${Math.round((o.smart.adjusted ?? o.smart.value) * 10) / 10}°</span>` : ""}${o.unit}</span>
-          <span style="color:var(--hot)">${o.high ? `≥${o.high.threshold}° · ${pct(o.high.yesPct)}` : "–"}</span>
+          <span style="color:var(--hot)">${o.high ? `≥${o.high.threshold}° · ${pct(o.high.yesPct)}${o.high.smartProb != null ? ` <span style="color:#c9a7ff">🧠${pct(o.high.smartProb)}</span>` : ""}` : "–"}</span>
         </div>
       </div>`).join("")}</details>`;
   }

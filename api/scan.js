@@ -654,19 +654,28 @@ function settlementLink(ev) {
   return code && /^[A-Z]{4}$/.test(code) ? `https://aviationweather.gov/data/metar/?id=${code}&hours=24` : null;
 }
 
-// ---------- Smart forecast: per-airport, self-calibrating blend of the best models ----------
-// 1) Previous Runs API → what each model forecast 1 and 2 days ahead, for the past ~7 days.
-// 2) Airport METARs (routine reports, Polymarket's settlement data) → the actual daily high/low.
-// 3) Per model: bias (shrunk toward 0 when data is thin) and an honest leave-one-out error.
-// 4) Keep the best model(s), weight by accuracy, subtract each model's bias, combine.
-// Recomputed from a rolling 7-day window, so it re-learns as new days come in.
+// ---------- Smart forecast v2: bias-corrected, skill-weighted multi-model blend with bucket odds ----------
+// How it learns, per airport, per high/low, per lead time (1, 2, 3 days ahead):
+// 1) Previous Runs API → what every model forecast 1/2/3 days ahead, for the past ~45 days.
+// 2) Real airport readings (IEM archive of routine METARs, topped up with the latest aviationweather.gov
+//    reports) → the actual daily high/low at the settlement station.
+// 3) Each model's bias = robust, recency-weighted average error (recent days count more; shrunk when thin).
+// 4) The 4 most accurate models after correction are blended, weighted by 1 / (their squared error).
+// 5) Every day is also predicted with everything learned WITHOUT that day. Those honest tests decide
+//    blend vs. single best model, and give the typical miss (σ) used to turn the forecast into odds.
+// 6) σ widens when the models disagree more than usual today, and shrinks as today's hours run out.
+// It's recomputed every few hours from a rolling window, so it keeps re-learning as new days settle.
 const SMART_IDS = MODELS.map(m => m[0]);
 const MODEL_NAME = Object.fromEntries(MODELS);
-const SMART_DAYS = 7, MIN_DAYS = 3, MIN_REPORTS = 18;
-const shrink = k => k / (k + 1);   // trust the learned bias more as days accumulate (6 days → 86%)
+const TRAIN_DAYS = 45, MIN_DAYS = 5, MIN_REPORTS = 18, LEADS = [1, 2, 3];
+const HALF_LIFE = 14;          // a day 14 days old counts half as much as yesterday
+const TOP_K = 4;               // models in the blend
 const avg = a => a.reduce((x, y) => x + y, 0) / a.length;
 const r1 = v => Math.round(v * 10) / 10;
+const r2 = v => Math.round(v * 100) / 100;
+const median = a => { const b = [...a].sort((x, y) => x - y), n = b.length; return n % 2 ? b[(n - 1) / 2] : (b[n / 2 - 1] + b[n / 2]) / 2; };
 const addDaysIso = (date, n) => new Date(Date.parse(date + "T12:00:00Z") + n * 86400000).toISOString().slice(0, 10);
+const iemLimit = limiter(3);
 
 const memo = {};
 function memoize(key, fn) {
@@ -685,22 +694,22 @@ function cached(key, ttlSec, fn) {
   });
 }
 
-// Daily high/low from each model's forecast made 1 and 2 days earlier
+// Daily high/low from each model's forecast made 1, 2 and 3 days earlier (+ hourly day-ahead for the graph)
 async function previousRunsDaily(lat, lon, unit, kind) {
-  let ids = ["best_match", ...SMART_IDS];
-  const leads = [1, 2];
-  const url = list => `https://previous-runs-api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
-    `&hourly=${leads.map(L => `temperature_2m_previous_day${L}`).join(",")}&models=${list.join(",")}` +
-    `&past_days=${SMART_DAYS + 2}&forecast_days=1&timezone=auto&temperature_unit=${unit === "C" ? "celsius" : "fahrenheit"}`;
-  let d;
-  try { d = await historyLimit(() => getJSON(url(ids), 20000)); }
-  catch (e) {
-    if (/^4/.test(e.message)) { ids = SMART_IDS; d = await historyLimit(() => getJSON(url(ids), 20000)); }   // retry without the blend if it isn't accepted
-    else throw e;
+  const url = (list, past) => `https://previous-runs-api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
+    `&hourly=${LEADS.map(L => `temperature_2m_previous_day${L}`).join(",")}&models=${list.join(",")}` +
+    `&past_days=${past}&forecast_days=1&timezone=auto&temperature_unit=${unit === "C" ? "celsius" : "fahrenheit"}`;
+  // Longest history first; step down if the service refuses (4xx) a big request
+  const tries = [[["best_match", ...SMART_IDS], TRAIN_DAYS + 2], [SMART_IDS, TRAIN_DAYS + 2], [SMART_IDS, 9]];
+  let d, ids, lastErr;
+  for (const [list, past] of tries) {
+    try { d = await historyLimit(() => getJSON(url(list, past), 25000)); ids = list; break; }
+    catch (e) { lastErr = e; if (!/^4/.test(e.message)) throw e; }
   }
+  if (!d) throw lastErr;
   const h = d.hourly || {}, out = {}, outHourly = {};
-  for (const id of ids) for (const L of leads) {
-    const arr = h[`temperature_2m_previous_day${L}_${id}`];
+  for (const id of ids) for (const L of LEADS) {
+    const arr = h[`temperature_2m_previous_day${L}_${id}`] || (ids.length === 1 ? h[`temperature_2m_previous_day${L}`] : null);
     if (!arr) continue;
     const byDate = {};
     (h.time || []).forEach((t, i) => {
@@ -714,130 +723,169 @@ async function previousRunsDaily(lat, lon, unit, kind) {
     if (L === 1) {
       const hourly = {};
       (h.time || []).forEach((t, i) => { if (arr[i] != null) hourly[t.slice(0, 13)] = arr[i]; });   // "YYYY-MM-DDTHH"
-      (outHourly[id] = hourly);
+      outHourly[id] = hourly;
     }
   }
   return { offset: d.utc_offset_seconds || 0, byModel: out, hourly: outHourly };
 }
 
-// Airport readings snapped to the nearest whole hour (local), for learning hour-of-day corrections
-function observedHourly(obs, offset, unit) {
-  const conv = c => unit === "C" ? c : c * 9 / 5 + 32, out = {};
-  for (const o of obs || []) {
-    const local = new Date(o.time + offset * 1000), min = local.getUTCMinutes();
-    if (min > 20 && min < 40) continue;                       // too far from a whole hour
-    const t = new Date(local.getTime() + (min >= 40 ? 3600e3 : 0)).toISOString().slice(0, 13);
-    out[t] = conv(o.c);
-  }
-  return out;
-}
-
-// Per model, a correction for each hour of the day: the TYPICAL (median) amount its 1-day-ahead
-// forecast ran from the airport at that hour, pooled over neighbouring hours, shrunk when few days
-// agree, and capped so one unusual spell of weather can't dominate. `skipDate` leaves a day out.
-const median = a => { const b = [...a].sort((x, y) => x - y), n = b.length; return n % 2 ? b[(n - 1) / 2] : (b[n / 2 - 1] + b[n / 2]) / 2; };
-function hourOfDayBias(modelHourly, obsH, skipDate = null) {
-  const err = Array.from({ length: 24 }, () => []);
-  for (const [t, ov] of Object.entries(obsH)) {
-    if (skipDate && t.startsWith(skipDate)) continue;
-    const mv = modelHourly[t];
-    if (mv != null) err[+t.slice(11, 13)].push(mv - ov);
-  }
-  return Array.from({ length: 24 }, (_, hr) => {
-    const pool = [...err[(hr + 23) % 24], ...err[hr], ...err[(hr + 1) % 24]];
-    if (pool.length < 6) return null;
-    const days = pool.length / 3;
-    const v = median(pool) * shrink(days / 2);                 // need several days before trusting fully
-    return Math.round(Math.max(-5, Math.min(5, v)) * 10) / 10;
+// ~45 days of routine airport reports from the Iowa Environmental Mesonet archive → daily max/min (°F).
+// Cached 6 h and shared by high/low, every phone and the auto-scan.
+function iemDaily(code, offset) {
+  return cached(`iem:v1:${code}:${offset}`, 6 * 3600, async () => {
+    const now = Date.now(), sts = new Date(now - (TRAIN_DAYS + 2) * 86400000).toISOString().slice(0, 13) + ":00Z";
+    const url = `https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py?station=${code}&data=tmpf&tz=Etc/UTC` +
+      `&format=onlycomma&latlon=no&missing=M&report_type=3&sts=${sts}&ets=${new Date(now).toISOString().slice(0, 13)}:00Z`;
+    const text = await iemLimit(async () => {
+      const r = await fetch(url, { signal: AbortSignal.timeout(20000) });
+      if (!r.ok) throw new Error(`${r.status} from IEM`);
+      return r.text();
+    });
+    const days = {};
+    for (const line of text.split("\n").slice(1)) {
+      const [, valid, tmpf] = line.split(",");
+      const f = parseFloat(tmpf), t = Date.parse((valid || "").replace(" ", "T") + ":00Z");
+      if (!Number.isFinite(f) || !Number.isFinite(t)) continue;
+      const dt = new Date(t + offset * 1000).toISOString().slice(0, 10), e = days[dt];
+      if (!e) days[dt] = { max: f, min: f, n: 1 }; else { e.max = Math.max(e.max, f); e.min = Math.min(e.min, f); e.n++; }
+    }
+    return days;
   });
 }
-// Honest check at this airport: predict each past hour with corrections learned WITHOUT that day,
-// at 0 %, 50 % and 100 % strength, and keep whichever tracked the real readings best.
-function chooseHourlyStrength(hourly, obsH, chosen) {
-  const dates = [...new Set(Object.keys(obsH).map(t => t.slice(0, 10)))];
-  const loo = {};                                              // loo[id][date] = corrections without that day
-  for (const c of chosen) { loo[c.id] = {}; for (const d of dates) loo[c.id][d] = hourOfDayBias(hourly[c.id] || {}, obsH, d); }
-  const strengths = [0, 0.5, 1], errs = strengths.map(() => []), blendErr = [];
-  for (const [t, ov] of Object.entries(obsH)) {
-    const d = t.slice(0, 10), hr = +t.slice(11, 13);
-    if (!chosen.every(c => hourly[c.id] && hourly[c.id][t] != null)) continue;
-    strengths.forEach((a, i) => {
-      let num = 0, den = 0;
-      for (const c of chosen) { const hb = loo[c.id][d][hr]; num += c.w * (hourly[c.id][t] - a * (hb ?? 0)); den += c.w; }
-      errs[i].push(Math.abs(num / den - ov));
-    });
-    if (hourly.best_match && hourly.best_match[t] != null) blendErr.push(Math.abs(hourly.best_match[t] - ov));
-  }
-  if (!errs[0].length) return null;
-  const mae = errs.map(e => avg(e)), best = mae.indexOf(Math.min(...mae));
-  return { strength: strengths[best], miss: r1(mae[best]), uncorrectedMiss: r1(mae[0]), blendMiss: blendErr.length ? r1(avg(blendErr)) : null, hours: errs[0].length };
-}
 
-// Actual daily high/low at the airport from routine reports (complete days only)
+// Actual daily high/low at the station (complete past days only): long IEM history, with the
+// latest precise aviationweather.gov reports taking over for the days they cover.
 async function observedDaily(code, offset, unit, kind) {
+  const conv = c => unit === "C" ? c : c * 9 / 5 + 32;
+  const days = {};
   if (code === "HKO") {
-    const conv = c => unit === "C" ? c : c * 9 / 5 + 32;
     const today = new Date(Date.now() + offset * 1000).toISOString().slice(0, 10);
-    const dates = Array.from({ length: SMART_DAYS + 1 }, (_, i) => addDaysIso(today, -(i + 1)));
-    const vals = await Promise.all(dates.map(hkoDay));
-    const days = {};
+    const dates = Array.from({ length: 8 }, (_, i) => addDaysIso(today, -(i + 1)));
+    const vals = await Promise.all(dates.map(d => hkoDay(d).catch(() => null)));
     dates.forEach((d, i) => { if (vals[i]) days[d] = { ext: conv(kind === "low" ? vals[i].min : vals[i].max), n: 99 }; });
     return days;
   }
-  const obs = await stationObs(code);
-  const conv = c => unit === "C" ? c : c * 9 / 5 + 32;
-  const days = {};
-  for (const o of obs || []) {
-    const dt = new Date(o.time + offset * 1000).toISOString().slice(0, 10), v = conv(o.c), e = days[dt];
-    if (!e) days[dt] = { ext: v, n: 1 }; else { e.ext = kind === "low" ? Math.min(e.ext, v) : Math.max(e.ext, v); e.n++; }
+  const [iem, obs] = await Promise.all([iemDaily(code, offset).catch(() => null), stationObs(code).catch(() => null)]);
+  for (const [dt, e] of Object.entries(iem || {})) {
+    const f = kind === "low" ? e.min : e.max;
+    days[dt] = { ext: unit === "C" ? (f - 32) * 5 / 9 : f, n: e.n };
   }
-  return days;
+  const recent = {};
+  for (const o of obs || []) {
+    const dt = new Date(o.time + offset * 1000).toISOString().slice(0, 10), v = conv(o.c), e = recent[dt];
+    if (!e) recent[dt] = { ext: v, n: 1 }; else { e.ext = kind === "low" ? Math.min(e.ext, v) : Math.max(e.ext, v); e.n++; }
+  }
+  for (const [dt, e] of Object.entries(recent)) if (e.n >= MIN_REPORTS) days[dt] = e;
+  return { ...days, _src: iem ? "iem" : "metar" };
 }
 
-// Score every model at this airport and choose/weight the best ones (cached 12 h)
+// ---- The learning core (pure maths; no network) ----
+// errs: [{ d, e, w }] (e = forecast − actual, w = recency weight) → robust, shrunk bias
+function fitBias(errs) {
+  if (!errs.length) return 0;
+  const es = errs.map(x => x.e), med = median(es);
+  const mad = median(es.map(e => Math.abs(e - med))) * 1.4826;
+  const lim = Math.max(2, 3 * mad);                                  // one freak day can't drag the bias
+  let sw = 0, sw2 = 0, s = 0;
+  for (const x of errs) { const c = Math.max(med - lim, Math.min(med + lim, x.e)); s += x.w * c; sw += x.w; sw2 += x.w * x.w; }
+  const neff = sw * sw / sw2;                                          // effective number of days
+  return Math.max(-8, Math.min(8, (s / sw) * neff / (neff + 2)));      // shrink toward 0 when days are few
+}
+function wmean(pairs) { let s = 0, w = 0; for (const [v, x] of pairs) { s += v * x; w += x; } return w ? s / w : null; }
+
+// Fit every model on `days` minus `skip`: bias + weighted squared error after correction
+function fitAll(series, obs, days, wOf, skip) {
+  const fit = {};
+  for (const [id, s] of Object.entries(series)) {
+    const errs = days.filter(d => d !== skip && s[d] != null).map(d => ({ d, e: s[d] - obs[d], w: wOf[d] }));
+    if (errs.length < MIN_DAYS - (skip ? 1 : 0)) continue;
+    const bias = fitBias(errs);
+    fit[id] = { bias, mse: wmean(errs.map(x => [(x.e - bias) ** 2, x.w])), n: errs.length };
+  }
+  return fit;
+}
+function blendWeights(fit) {
+  const top = Object.entries(fit).sort((a, b) => a[1].mse - b[1].mse).slice(0, TOP_K);
+  const raw = top.map(([id, f]) => [id, 1 / Math.max(0.25, f.mse)]);
+  const tot = raw.reduce((a, [, w]) => a + w, 0);
+  return raw.map(([id, w]) => ({ id, w: w / tot, bias: fit[id].bias, mse: fit[id].mse }));
+}
+function predict(chosen, vals) {
+  const have = chosen.filter(c => vals[c.id] != null);
+  if (!have.length) return null;
+  const ws = have.reduce((a, c) => a + c.w, 0);
+  return { v: have.reduce((a, c) => a + c.w * (vals[c.id] - c.bias), 0) / ws, have };
+}
+const wstd = (vals, chosen) => {             // weighted spread of the corrected model forecasts
+  const p = predict(chosen, vals); if (!p || p.have.length < 2) return null;
+  const ws = p.have.reduce((a, c) => a + c.w, 0);
+  return Math.sqrt(p.have.reduce((a, c) => a + c.w * ((vals[c.id] - c.bias) - p.v) ** 2, 0) / ws);
+};
+
+export function learnLead(series, obs, unit) {
+  const ids = Object.keys(series).filter(id => id !== "best_match");
+  const cand = Object.fromEntries(ids.map(id => [id, series[id]]));
+  const days = Object.keys(obs).filter(d => ids.some(id => cand[id][d] != null)).sort();
+  if (days.length < MIN_DAYS) return null;
+  const last = days[days.length - 1];
+  const wOf = Object.fromEntries(days.map(d => [d, 0.5 ** ((Date.parse(last) - Date.parse(d)) / 86400000 / HALF_LIFE)]));
+  const valsOn = d => Object.fromEntries(ids.map(id => [id, cand[id][d]]));
+
+  // Honest test: predict each day from everything learned without it
+  const blendRes = [], bestRes = [], past = {}, pastBest = {};
+  for (const d of days) {
+    const fit = fitAll(cand, obs, days, wOf, d);
+    if (!Object.keys(fit).length) continue;
+    const chosen = blendWeights(fit), vals = valsOn(d);
+    const p = predict(chosen, vals);
+    const bestId = Object.keys(fit).filter(id => vals[id] != null).sort((a, b) => fit[a].mse - fit[b].mse)[0];
+    if (!p || !bestId) continue;
+    const pb = vals[bestId] - fit[bestId].bias;
+    blendRes.push([p.v - obs[d], wOf[d]]); bestRes.push([pb - obs[d], wOf[d]]);
+    past[d] = r1(p.v); pastBest[d] = r1(pb);
+  }
+  if (blendRes.length < MIN_DAYS - 1) return null;
+  const mae = res => wmean(res.map(([e, w]) => [Math.abs(e), w]));
+  const rmse = res => Math.sqrt(wmean(res.map(([e, w]) => [e * e, w])));
+  const method = mae(blendRes) <= mae(bestRes) ? "blend" : "best";
+  const res = method === "blend" ? blendRes : bestRes;
+
+  // Final fit on every day, for today's forecast
+  const fit = fitAll(cand, obs, days, wOf, null);
+  let chosen = blendWeights(fit);
+  if (method === "best") chosen = chosen.slice(0, 1).map(c => ({ ...c, w: 1 }));
+  const spreads = days.map(d => [wstd(valsOn(d), blendWeights(fit)), wOf[d]]).filter(([s]) => s != null);
+  const floor = unit === "C" ? 0.5 : 0.9;
+  const bm = series.best_match ? days.filter(d => series.best_match[d] != null).map(d => [Math.abs(series.best_match[d] - obs[d]), wOf[d]]) : [];
+  return {
+    method, days: days.length,
+    chosen: chosen.map(c => ({ id: c.id, w: r2(c.w), bias: r1(c.bias), miss: r1(Math.sqrt(c.mse)) })),
+    sigma: r2(Math.max(floor, rmse(res))),
+    spreadRef: spreads.length ? r2(wmean(spreads)) : null,
+    smartMiss: r1(mae(res)), bestMiss: r1(mae(bestRes)), blendMiss: bm.length ? r1(wmean(bm)) : null,
+    past: method === "blend" ? past : pastBest,
+    models: Object.fromEntries(Object.entries(fit).map(([id, f]) => [id, { bias: r1(f.bias), miss: r1(Math.sqrt(f.mse)), n: f.n }]))
+  };
+}
+
+// Score every model at this airport and learn the blend (cached 6 h, so it re-learns several times a day)
 function stationSkill(st, code, unit, kind) {
-  return cached(`skill:v9:${code}:${unit}:${kind}`, 12 * 3600, async () => {
+  return cached(`skill:v10:${code}:${unit}:${kind}`, 6 * 3600, async () => {
     if (!/^[A-Z]{4}$/.test(code) && code !== "HKO") return { days: 0, leads: {}, reason: "No airport reports for this station", _ttl: 3600 };
     const pr = await previousRunsDaily(st[0], st[1], unit, kind);
-    const obs = await observedDaily(code, pr.offset, unit, kind);
+    const raw = await observedDaily(code, pr.offset, unit, kind);
     const localToday = new Date(Date.now() + pr.offset * 1000).toISOString().slice(0, 10);
-    const days = Object.keys(obs).filter(d => d < localToday && obs[d].n >= MIN_REPORTS).sort().slice(-SMART_DAYS);
-    const res = { days: days.length, dates: days, leads: {}, at: new Date().toISOString() };
-
-    if (days.length < MIN_DAYS) { res.reason = code === "HKO" ? "Not enough Observatory daily reports yet" : "Not enough complete days of airport reports yet"; res._ttl = 3600; return res; }
-    for (const L of [1, 2]) {
-      const stats = {};
-      for (const id of ["best_match", ...SMART_IDS]) {
-        const series = pr.byModel[id]?.[L];
-        if (!series) continue;
-        const ds = days.filter(d => series[d] != null);
-        if (ds.length < MIN_DAYS) continue;
-        const err = Object.fromEntries(ds.map(d => [d, series[d] - obs[d].ext]));   // + = model too warm
-        const errs = Object.values(err), n = errs.length;
-        // Typical (median) error, so one unusual day can't drag the correction; shrunk when days are few
-        const looBias = d => median(ds.filter(x => x !== d).map(x => err[x])) * shrink(n - 1);   // learned without day d
-        // Judge each model at its best correction strength (none / half / full), on days it didn't learn from
-        const rmseAt = a => Math.sqrt(avg(ds.map(d => (err[d] - a * looBias(d)) ** 2)));
-        const rm = [0, 0.5, 1].map(rmseAt);
-        const a = [0, 0.5, 1][rm.indexOf(Math.min(...rm))];
-        stats[id] = { n, a, bias: r1(median(errs) * shrink(n)), rawMiss: r1(avg(errs.map(Math.abs))), rmse: Math.min(...rm), err, ds, looBias };
-      }
-      const ranked = SMART_IDS.filter(id => stats[id]).sort((a, b) => stats[a].rmse - stats[b].rmse);
-      if (!ranked.length) continue;
-      // ONE model: the single most accurate model at this airport for this (high or low), with its own bias.
-      // Runners-up are kept only as backups in case the top model has no forecast for a day.
-      const top = ranked[0], T = stats[top];
-      const smartErrs = T.ds.map(d => T.err[d] - T.a * T.looBias(d));      // tested on days it didn't learn from
-      res.leads[L] = {
-        chosen: ranked.slice(0, 3).map(id => ({ id, w: 1, bias: r1(stats[id].bias * stats[id].a), miss: r1(stats[id].rmse), strength: stats[id].a })),
-        strength: T.a,
-        smartMiss: smartErrs.length ? r1(avg(smartErrs.map(Math.abs))) : null,
-        blendMiss: stats.best_match ? stats.best_match.rawMiss : null,
-        past: Object.fromEntries(T.ds.map((d, i) => [d, r1(obs[d].ext + smartErrs[i])])),
-        models: Object.fromEntries(Object.entries(stats).map(([id, S]) => [id, { bias: S.bias, rawMiss: S.rawMiss, n: S.n }]))
-      };
+    const obs = {};
+    for (const [d, e] of Object.entries(raw)) if (d !== "_src" && d < localToday && e.n >= MIN_REPORTS) obs[d] = e.ext;
+    const res = { days: Object.keys(obs).length, leads: {}, source: raw._src || "hko", at: new Date().toISOString() };
+    if (res.days < MIN_DAYS) { res.reason = code === "HKO" ? "Not enough Observatory daily reports yet" : "Not enough complete days of airport reports yet"; res._ttl = 3600; return res; }
+    for (const L of LEADS) {
+      const series = {};
+      for (const [id, byL] of Object.entries(pr.byModel)) if (byL[L]) series[id] = byL[L];
+      const out = learnLead(series, obs, unit);
+      if (out) res.leads[L] = out;
     }
-    if (!Object.keys(res.leads).length) res._ttl = 3600;
+    if (!Object.keys(res.leads).length) { res.reason = "Model history didn't line up with airport reports"; res._ttl = 3600; }
     return res;
   });
 }
@@ -857,7 +905,29 @@ function currentModelsDaily(lat, lon, code, unit, kind) {
   });
 }
 
-async function smartFor(st, code, unit, kind, date, localToday) {
+// Normal CDF (Abramowitz–Stegun erf, error < 1.5e-7)
+function phi(z) {
+  const t = 1 / (1 + 0.3275911 * Math.abs(z) / Math.SQRT2);
+  const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-z * z / 2);
+  return z >= 0 ? (1 + y) / 2 : (1 - y) / 2;
+}
+// Chance (0–100) that the settled whole-degree value lands in an edge bucket. `obsExt` = what the
+// airport has already recorded today: a high can't finish below it, a low can't finish above it.
+export function bucketProb(mean, sigma, side, threshold, kind, obsExt = null) {
+  if (mean == null || !sigma) return null;
+  const hi = kind !== "low";
+  if (obsExt != null) {
+    const r = Math.round(obsExt);
+    if (hi && side === "HIGH" && r >= threshold) return 100;
+    if (hi && side === "LOW" && r > threshold) return 0;
+    if (!hi && side === "LOW" && r <= threshold) return 100;
+    if (!hi && side === "HIGH" && r < threshold) return 0;
+  }
+  const p = side === "HIGH" ? 1 - phi((threshold - 0.5 - mean) / sigma) : phi((threshold + 0.5 - mean) / sigma);
+  return Math.round(Math.max(0.1, Math.min(99.9, p * 100)) * 10) / 10;
+}
+
+async function smartFor(st, code, unit, kind, date, localToday, offset = 0) {
   const [skill, cur] = await Promise.all([
     stationSkill(st, code, unit, kind).catch(e => ({ days: 0, leads: {}, reason: "Couldn't load model history (" + (e && e.message || e) + ")" })),
     currentModelsDaily(st[0], st[1], code, unit, kind)
@@ -865,24 +935,32 @@ async function smartFor(st, code, unit, kind, date, localToday) {
   const today = cur && cur[date];
   if (!today || !Object.keys(today).length) return null;
   const ahead = Math.round((Date.parse(date) - Date.parse(localToday)) / 86400000);
-  const lead = Math.min(2, Math.max(1, ahead));
-  const L = skill?.leads?.[lead] || skill?.leads?.[1];
-  const used = L ? L.chosen.filter(c => today[c.id] != null).slice(0, 1) : [];
-  if (!used.length) {
-    // Not enough history: plain average of the models, no bias correction
-    const ids = Object.keys(today);
-    return { value: r1(avg(ids.map(id => today[id]))), fallback: true, reason: skill?.reason || "No model history yet",
-      days: skill?.days || 0, used: ids.map(id => ({ id, name: MODEL_NAME[id] || id, w: r1(1 / ids.length * 100) / 100, bias: 0 })) };
+  const want = Math.min(3, Math.max(1, ahead));
+  const lead = [want, 1, 2, 3].find(L => skill?.leads?.[L]);
+  const L = lead ? skill.leads[lead] : null;
+  // Today: uncertainty shrinks as the day's hours run out (the airport readings cap the rest)
+  const hoursLeft = ahead === 0 ? Math.max(0, 24 - new Date(Date.now() + offset * 1000).getUTCHours()) : 24;
+  const dayFactor = ahead === 0 ? Math.max(0.35, Math.sqrt(hoursLeft / 24)) : 1;
+  const pred = L ? predict(L.chosen, today) : null;
+  if (!pred) {
+    // Not enough history: plain average of the models, with a rough typical miss
+    const ids = Object.keys(today), mean = avg(ids.map(id => today[id]));
+    const base = (unit === "C" ? 1.4 : 2.5) + (unit === "C" ? 0.3 : 0.5) * (Math.max(1, ahead) - 1);
+    return { value: r1(mean), fallback: true, reason: skill?.reason || "No model history yet", days: skill?.days || 0,
+      sigma: r2(base * dayFactor), lead: want,
+      used: ids.map(id => ({ id, name: MODEL_NAME[id] || id, w: r2(1 / ids.length), bias: 0 })) };
   }
-  const ws = used.reduce((a, c) => a + c.w, 0);
-  const value = used.reduce((a, c) => a + c.w * (today[c.id] - c.bias), 0) / ws;
+  // Wider when today's models disagree more than they usually do here
+  const sp = wstd(today, L.chosen);
+  const spreadFactor = sp != null && L.spreadRef ? Math.max(0.85, Math.min(1.6, Math.sqrt(sp / Math.max(0.3, L.spreadRef)))) : 1;
+  const ws = pred.have.reduce((a, c) => a + c.w, 0);
   return {
-    value: r1(value), lead, days: skill.days,
-    used: used.map(c => ({ id: c.id, name: MODEL_NAME[c.id] || c.id, w: r1(c.w / ws * 100) / 100, bias: c.bias, miss: c.miss, raw: r1(today[c.id]),
-      hb: skill.hourBias && skill.hourBias[c.id] ? skill.hourBias[c.id] : null })),
-    smartMiss: L.smartMiss, blendMiss: L.blendMiss,
-    pastModel: skill.leads?.[1]?.chosen?.[0]?.id || null,   // the day-ahead pick, for the past part of the line
-    pastDaily: skill.leads?.[1]?.past || null   // honest day-ahead Smart high/low for past days
+    value: r1(pred.v), lead, days: L.days, method: L.method, source: skill.source,
+    sigma: r2(L.sigma * spreadFactor * dayFactor), baseSigma: L.sigma,
+    used: pred.have.map(c => ({ id: c.id, name: MODEL_NAME[c.id] || c.id, w: r2(c.w / ws), bias: c.bias, miss: c.miss, raw: r1(today[c.id]) })),
+    smartMiss: L.smartMiss, blendMiss: L.blendMiss, bestMiss: L.bestMiss,
+    pastModel: skill.leads?.[1]?.chosen?.[0]?.id || null,   // the day-ahead lead model, for the past part of the line
+    pastDaily: skill.leads?.[1]?.past || null                // honest day-ahead Smart high/low for past days
   };
 }
 
@@ -909,7 +987,7 @@ export async function tempScan(events, t0, near = 0, kind = "high") {
       try { f = await forecastHigh(st[0], st[1], b.unit, date, kind); } catch { f = null; fcFailed = true; }
       if (f && !smartTried && date >= f.localToday) {
         smartTried = true;
-        try { smart = await smartFor(st, code, b.unit, kind, date, f.localToday); } catch { smart = null; }
+        try { smart = await smartFor(st, code, b.unit, kind, date, f.localToday, f.offset); } catch { smart = null; }
       }
       if (f && date < f.localToday) { isFinished = true; break; }
       let fc = f ? f.value : null;
@@ -932,7 +1010,11 @@ export async function tempScan(events, t0, near = 0, kind = "high") {
       const p = yesPrice(m);
       const yesPct = p == null ? null : Math.round(p * 1000) / 10;
       row.unit = b.unit; row.forecast = fc;
-      row[b.side === "LOW" ? "low" : "high"] = { threshold: b.value, label, yesPct };
+      // Smart chance this bucket settles YES, and how far that is from the market price
+      const obsExt = obsNow ? (hi ? obsNow.max : obsNow.min) : null;
+      const smartProb = smart ? bucketProb(smart.value, smart.sigma, b.side, b.value, kind, obsExt) : null;
+      const smartEdge = smartProb != null && yesPct != null ? r1(smartProb - yesPct) : null;
+      row[b.side === "LOW" ? "low" : "high"] = { threshold: b.value, label, yesPct, smartProb, smartEdge };
       const r = Math.round(fc);
       const past = b.side === "HIGH" ? r - b.value : b.value - r;
       // Smart forecast is judged by exactly the same rule
@@ -947,7 +1029,7 @@ export async function tempScan(events, t0, near = 0, kind = "high") {
           yesPct, noPct: p == null ? null : Math.round((1 - p) * 1000) / 10,
           station: code, stationName: st[2], lat: st[0], lon: st[1],
           url: row.url, slug: ev.slug, nearMiss: best < 0, settle: settlementLink(ev),
-          smart: row.smart || null, smartRounded: sr, smartPast: spast,
+          smart: row.smart || null, smartRounded: sr, smartPast: spast, smartProb, smartEdge,
           triggers: { openmeteo: status(past), smart: status(spast) },
           forecastModel: fcModel, observed: row.observed || null, tz: f.tz,
           kind, locked: !!(obsNow && (hi ? b.side === "HIGH" && Math.round(obsNow.max) >= b.value
@@ -1126,7 +1208,7 @@ async function graphOne(slug, days = 1) {
   let smart = null, smartError = null;
   try {
     const localToday = new Date(Date.now() + off * 1000).toISOString().slice(0, 10);
-    const sm = date >= localToday ? await smartFor(st, code, unit, kind, date, localToday) : null;
+    const sm = date >= localToday ? await smartFor(st, code, unit, kind, date, localToday, off) : null;
     if (!sm) smartError = date < localToday ? "market day has passed" : "no Smart forecast";
     if (sm && sm.used && sm.used.length) {
       // The line is the one chosen model's own hourly forecast. Its high/low is then moved onto the
