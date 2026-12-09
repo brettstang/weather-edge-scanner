@@ -755,7 +755,9 @@ const MODEL_COLORS = {
 const shortDay = d => { const t = new Date(d + "T12:00:00Z"); return ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"][t.getUTCDay()] + " " + t.getUTCDate(); };
 const SHORT = { ecmwf_ifs025: "ECMWF", gfs_seamless: "GFS", gem_seamless: "GEM", icon_seamless: "ICON", ukmo_seamless: "UKMO", meteofrance_seamless: "Météo-Fr", jma_seamless: "JMA" };
 function dayGraph(g, opt = {}) {
-  const W = opt.W || 340, H = opt.H || 230, L = 34, R = 10, T = 14, B = 26;
+  const wx = g.wx || [], hasWx = wx.length > 0;
+  const CS = hasWx ? 18 : 0, PS = hasWx ? 22 : 0;              // cloud strip (top) / precipitation strip (bottom)
+  const W = opt.W || 340, H = (opt.H || 230) + (opt.fs ? 0 : CS + PS), L = 34, R = 10, T = 14 + CS, B = 26 + PS;
   const models = g.models || [];
   const pts = [...g.forecast.map(p => p.v), ...g.observed.map(p => p.v), ...models.flatMap(m => m.points.map(p => p.v)), ...(g.smart ? g.smart.points.map(p => p.v) : [])];
   if (!pts.length) return `<div class="gsum">No hourly data for this day yet.</div>`;
@@ -804,6 +806,22 @@ function dayGraph(g, opt = {}) {
     score("blend", g.forecast); models.forEach(m => score(m.id, m.points));
     if (g.smart) score("smart", g.smart.points);
   }
+  // Past hours: cloud cover as shaded cells along the top, precipitation as blue bars along the bottom
+  let wxHtml = "";
+  if (hasWx) {
+    const cy = 14, ch = 12, py = H - B + PS - 3, ph = PS - 6;   // precip bars grow up from py
+    const pMax = Math.max(1, ...wx.map(w => w.precip || 0));     // scale: at least 1 mm full height
+    const cw = Math.max(0.6, x(60) - x(0) - 0.4);
+    wxHtml = `<g class="wx">
+      <rect x="${L}" y="${cy}" width="${x(Math.max(...wx.map(w => w.m)) + 60) - L}" height="${ch}" fill="rgba(255,255,255,.04)"/>
+      ${wx.map(w => w.cloud == null ? "" : `<rect x="${x(w.m).toFixed(1)}" y="${cy}" width="${cw.toFixed(1)}" height="${ch}" fill="#cfd6ea" opacity="${(0.06 + 0.8 * w.cloud / 100).toFixed(2)}"/>`).join("")}
+      <text x="${L - 6}" y="${cy + 10}" text-anchor="end" font-size="10" fill="rgba(235,238,255,.6)">☁️</text>
+      <line x1="${L}" x2="${W - R}" y1="${py + 0.5}" y2="${py + 0.5}" stroke="rgba(94,200,255,.25)"/>
+      ${wx.map(w => !w.precip ? "" : `<rect x="${x(w.m).toFixed(1)}" y="${(py - Math.max(1.5, w.precip / pMax * ph)).toFixed(1)}" width="${cw.toFixed(1)}" height="${Math.max(1.5, w.precip / pMax * ph).toFixed(1)}" fill="#5ec8ff"/>`).join("")}
+      <text x="${L - 6}" y="${py - 2}" text-anchor="end" font-size="10" fill="rgba(235,238,255,.6)">💧</text>
+      ${wx.some(w => w.precip) ? `<text x="${W - R}" y="${py + 9}" text-anchor="end" font-size="8.5" fill="rgba(94,200,255,.8)">max ${Math.max(...wx.map(w => w.precip || 0))} mm/h</text>` : ""}
+    </g>`;
+  }
   const gid = "g" + Math.random().toString(36).slice(2, 9);
   GRAPHS[gid] = { g, W, H, L, R, T, B, lo, hi, x, y, models };
   const legend = [
@@ -815,7 +833,7 @@ function dayGraph(g, opt = {}) {
   const best = Object.entries(miss).sort((a, b) => a[1].avg - b[1].avg)[0];
   const gsumHtml = `<div class="gsum">${esc(g.city)} · ${days > 1 ? `${esc(dayName(g.dates[0]))} – ${fmtDate(g.date)}` : fmtDate(g.date)} · ${esc(g.station)}${ext ? ` · ${g.observed.includes(ext) ? "recorded" : "expected"} ${word} <b>${r1(ext.v)}°${g.unit}</b> at ${hhmm(ext.m)}` : ""}${g.smart ? ` · <span style="color:${SMART_COLOR}">🧠 Smart <b>${r1(g.smart.value)}°</b></span>` : ""}</div>`;
   const svgHtml = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Temperature graph by model" data-gid="${gid}" style="touch-action:none">
-      ${grid}${hrs}
+      ${grid}${hrs}${wxHtml}
       ${edgeLine(g.lowEdge, "#5ec8ff", `≤${g.lowEdge}° edge`)}${edgeLine(g.highEdge, "#ff9f43", `≥${g.highEdge}° edge`)}
       ${now != null && now < span ? `<rect x="${L}" y="${T}" width="${Math.max(0, x(now) - L)}" height="${H - T - B}" fill="rgba(255,255,255,.035)"/>
         <line x1="${x(now)}" x2="${x(now)}" y1="${T}" y2="${H - B}" stroke="rgba(255,255,255,.4)" stroke-dasharray="2 3"/>
@@ -850,10 +868,10 @@ function dayGraph(g, opt = {}) {
       <button class="li" data-key="${l.key}"><i style="background:${l.color}${l.dash ? ";background-image:repeating-linear-gradient(90deg,transparent 0 3px,#14162b 3px 5px)" : ""}"></i>
         <span>${esc(l.name)}${l.miss ? `<small class="miss${best && best[0] === l.key ? " best" : ""}">${best && best[0] === l.key ? "★ " : ""}±${l.miss.avg.toFixed(1)}°<span class="mw"> miss</span></small>` : ""}</span><b>${l.val != null ? `${r1(l.val)}°` : ""}</b></button>`).join("")}
     </div>
-    <div class="gtip">Tap a name to highlight its line. Shaded area = hours already passed. <span style="color:#ffd166">Yellow ring</span> = the day’s real/expected ${word}; <span style="color:${SMART_COLOR}">purple ring</span> = where the 🧠 Smart line hits its ${word}.</div>
+    <div class="gtip">Tap a name to highlight its line. Shaded area = hours already passed.${hasWx ? " Past hours: ☁️ top strip = cloud cover (darker = clearer, brighter = cloudier), 💧 bottom bars = precipitation per hour." : ""} <span style="color:#ffd166">Yellow ring</span> = the day’s real/expected ${word}; <span style="color:${SMART_COLOR}">purple ring</span> = where the 🧠 Smart line hits its ${word}.</div>
     <button class="grange" data-days="${days > 1 ? 1 : 4}">${days > 1 ? "📅 Show just this day" : "🗓️ Show past 3 days"}</button>
     ${days > 1 && best ? `<div class="gtip">Most accurate here over the past days: <b style="color:${colorOf(best[0])}">${esc(best[0] === "blend" ? "Blend" : best[0] === "smart" ? "🧠 Smart" : SHORT[best[0]] || best[0])}</b> (±${best[1].avg.toFixed(1)}° on the daily ${word}). ${g.pastAhead ? "Past hours show what each source forecast 1 day ahead, so this is a fair test." : "Past hours use each model's latest run, so real day-ahead forecasts miss by more."}</div>` : ""}
-    ${g.smart && !g.smart.fallback && g.smart.lineModels ? `<div class="gtip">🧠 Smart line = <b>${esc(SHORT[g.smart.lineModels[0]] || g.smart.lineModels[0])}</b>, the most accurate model at ${esc(g.station)} over the past 7 days, with its high/low moved by its learned bias.</div>` : ""}`;
+    ${g.smart && !g.smart.fallback && g.smart.lineModels ? `<div class="gtip">🧠 Smart line = <b>${esc(SHORT[g.smart.lineModels[0]] || g.smart.lineModels[0])}</b>, the top-weighted model at ${esc(g.station)}, with its high/low moved onto the bias-corrected 🧠 Smart value.</div>` : ""}`;
   if (opt.fs) return `
     <div class="fsl">
       <div class="fsc">${gsumHtml}${svgHtml}</div>
@@ -912,15 +930,18 @@ function drawCrosshair(box, minute) {
   box.querySelector(".xh").innerHTML = `<line x1="${x(minute)}" x2="${x(minute)}" y1="${T}" y2="${H - B}" stroke="rgba(255,255,255,.6)" stroke-width="1"/>${dots}`;
   const name = k => k === "obs" && g.station === "HKO" ? "Observatory" : LABEL[k] || SHORT[k] || k;
   const ro = box.querySelector(".readout");
+  const w = (g.wx || []).find(q => q.m === minute);
+  const wxLine = w ? `<div class="rhead" style="margin-top:4px">☁️ Cloud ${w.cloud ?? "?"}% · 💧 ${w.precip ?? "?"} mm</div>` : "";
   if (sel) {
     const r = rows[0];
     ro.innerHTML = r
       ? `<span class="rdot" style="background:${colorOf(sel)}"></span><b>${esc(name(sel))}</b> at <b>${hhmm(sel === "obs" ? r.p.m : minute)}</b>: <span class="rbig">${r1(r.p.v)}${unit}</span>`
       : `<b>${esc(name(sel))}</b> has no value at ${hhmm(minute)}${sel === "obs" ? " (no airport report near this time yet)" : ""}`;
+    ro.innerHTML += wxLine;
   } else {
     rows.sort((a, b) => b.p.v - a.p.v);
     ro.innerHTML = `<div class="rhead">${hhmm(minute)} local</div><div class="rgrid">${rows.map(r =>
-      `<span><span class="rdot" style="background:${colorOf(r.k)}"></span>${esc(name(r.k))}${r.k === "obs" ? ` <small>(${hhmm(r.p.m)})</small>` : ""}</span><b>${r1(r.p.v)}${unit}</b>`).join("")}</div>`;
+      `<span><span class="rdot" style="background:${colorOf(r.k)}"></span>${esc(name(r.k))}${r.k === "obs" ? ` <small>(${hhmm(r.p.m)})</small>` : ""}</span><b>${r1(r.p.v)}${unit}</b>`).join("")}</div>${wxLine}`;
   }
   box.dataset.min = minute;
 }

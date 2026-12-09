@@ -1132,6 +1132,14 @@ function blendHourly(lat, lon, unit, pastDays) {
     `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&hourly=temperature_2m&temperature_unit=${unit === "C" ? "celsius" : "fahrenheit"}&timezone=auto&past_days=${pastDays}&forecast_days=16`);
   return blendCache[key];
 }
+// Hourly cloud cover (%) and precipitation (mm) at the station, for the graph's past hours
+const skyHourlyCache = ttlCache();
+function skyHourly(lat, lon, pastDays) {
+  const key = `${lat},${lon},${pastDays}`;
+  if (!skyHourlyCache[key]) skyHourlyCache[key] = getJSON(
+    `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&hourly=cloud_cover,precipitation&timezone=auto&past_days=${pastDays}&forecast_days=2`);
+  return skyHourlyCache[key];
+}
 const addDays = (date, n) => new Date(Date.parse(date + "T12:00:00Z") + n * 86400000).toISOString().slice(0, 10);
 
 async function graphOne(slug, days = 1) {
@@ -1257,9 +1265,21 @@ async function graphOne(slug, days = 1) {
       }
     }
   } catch (e) { smartError = String(e && e.stack || e).slice(0, 300); }
+  // ---- Past hours: cloud cover (top strip) and precipitation (bottom strip) ----
+  const wx = [];
+  try {
+    const sky = await skyHourly(st[0], st[1], past);
+    const hs = sky.hourly || {};
+    (hs.time || []).forEach((t, i) => {
+      const mm = toM(t);
+      if (mm == null || (nowMin != null && mm + 60 > nowMin)) return;     // completed hours only
+      if (hs.cloud_cover[i] == null && hs.precipitation[i] == null) return;
+      wx.push({ m: mm, cloud: hs.cloud_cover[i], precip: hs.precipitation[i] == null ? null : Math.round(hs.precipitation[i] * 100) / 100 });
+    });
+  } catch {}
   const pastAhead = !!pr;
   const city = (ev.title || "").replace(/.*(?:highest|lowest) temperature in /i, "").replace(/ on .*/i, "").replace(/\?$/, "");
-  return { city, date, dates, days, unit, kind, tz: data.timezone || null, station: code, stationName: st[2], forecast, models, smart, smartError, observed, nowMin, lowEdge, highEdge, pastAhead };
+  return { city, date, dates, days, unit, kind, tz: data.timezone || null, station: code, stationName: st[2], forecast, models, smart, smartError, observed, nowMin, lowEdge, highEdge, pastAhead, wx };
 }
 
 const send = (res, code, body) => { res.setHeader("Cache-Control", "no-store"); return res.status(code).json(body); };
